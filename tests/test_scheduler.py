@@ -279,7 +279,7 @@ def test_poll_creation_never_discovers_or_reactivates_removed_candidates(
     assert db.get_restaurant(conn, removed_id).active is False
 
 
-def test_creation_excludes_last_week_winner_even_when_required(tmp_path):
+def test_creation_includes_last_week_winner_when_required(tmp_path):
     from datetime import datetime, timedelta, timezone
 
     conn = db.init_db(str(tmp_path / 'lunch.db'))
@@ -293,12 +293,12 @@ def test_creation_excludes_last_week_winner_even_when_required(tmp_path):
     poll_id = scheduler.create_weekly_poll(
         _config(), conn, client, poll_size=3, required_restaurant_ids=[ids[0]],
     )
-    assert set(db.get_poll_option_ids(conn, poll_id)) == set(ids[1:])
+    assert set(db.get_poll_option_ids(conn, poll_id)) == set(ids)
     assert db.get_restaurant(conn, ids[0]).active
-    assert db.get_restaurant(conn, ids[0]).times_selected == 1
+    assert db.get_restaurant(conn, ids[0]).times_selected == 2
 
 
-def test_creation_skips_when_only_last_week_winner_is_available(tmp_path):
+def test_creation_can_reuse_last_week_winner(tmp_path):
     from datetime import datetime, timedelta, timezone
 
     conn = db.init_db(str(tmp_path / 'lunch.db'))
@@ -309,6 +309,22 @@ def test_creation_skips_when_only_last_week_winner_is_available(tmp_path):
                  ((datetime.now(timezone.utc) - timedelta(days=7)).isoformat(), previous))
     conn.commit()
     client = _OkClient()
-    assert scheduler.create_weekly_poll(_config(), conn, client) is None
-    assert client.calls == 0
-    assert db.get_open_poll(conn, 'C_TEST') is None
+    assert scheduler.create_weekly_poll(_config(), conn, client) is not None
+    assert client.calls == 1
+    assert db.get_open_poll(conn, 'C_TEST') is not None
+
+
+def test_multiple_scheduled_channels_have_independent_jobs(tmp_path):
+    config = load_config(env={"SCHEDULED_CHANNEL_IDS": "C_A,C_B,C_A"},
+                         load_dotenv=False, config_path="__none__.yaml")
+    assert config.scheduled_channel_ids == ("C_A", "C_B")
+    conn = db.init_db(str(tmp_path / "multi.db"))
+    _seed(conn)
+    scheduled = scheduler.build_scheduler(config, conn, _OkClient())
+    jobs = {job.id: job for job in scheduled.get_jobs()}
+    assert set(jobs) == {f"{phase}:{channel}" for phase in ("poll_create", "poll_close", "order_reminder")
+                         for channel in ("C_A", "C_B")}
+    for channel in ("C_A", "C_B"):
+        jobs[f"poll_create:{channel}"].func()
+        assert db.get_open_poll(conn, channel)
+    assert db.get_open_poll(conn, config.slack_channel_id) is None

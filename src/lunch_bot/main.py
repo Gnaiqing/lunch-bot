@@ -31,7 +31,6 @@ logger = logging.getLogger(__name__)
 REQUIRED_SETTINGS = {
     "slack_bot_token": "SLACK_BOT_TOKEN",
     "slack_app_token": "SLACK_APP_TOKEN",
-    "slack_channel_id": "SLACK_CHANNEL_ID",
 }
 
 # The LLM is optional, but when enabled it needs the API key for the ACTIVE

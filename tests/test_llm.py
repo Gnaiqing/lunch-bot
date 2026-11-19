@@ -136,6 +136,29 @@ def test_build_llm_client_anthropic(tmp_path):
     assert client.model == "claude-haiku-4-5"
 
 
+def test_anthropic_route_uses_supported_sdk_arguments(monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import create_autospec
+
+    client = AnthropicClient(api_key="sk-ant-test")
+    payload = {
+        "intent": "create_poll", "mode": "execute",
+        "restaurant_names": [], "cuisines": [], "count": None,
+        "negated": False, "hypothetical": False, "ambiguous": False,
+        "clarification": None,
+    }
+    # Enforce the installed SDK signature without making a network request.
+    create = create_autospec(client._client.messages.create, return_value=SimpleNamespace(
+        content=[SimpleNamespace(type="text", text=json.dumps(payload))]
+    ))
+    monkeypatch.setattr(client._client.messages, "create", create)
+
+    command = client.route_message("create a poll for this week", "No open poll.")
+
+    assert command.kind == "create_poll"
+    create.assert_called_once()
+
+
 def test_build_llm_client_openai(tmp_path):
     pytest.importorskip("openai")  # optional at test time
     cfg = _cfg(tmp_path, {"LLM_PROVIDER": "openai", "OPENAI_API_KEY": "sk-openai-test"})

@@ -7,7 +7,7 @@ are reproducible.
 import random
 
 from lunch_bot.models import Restaurant
-from lunch_bot.selection import score_restaurant, select_candidates
+from lunch_bot.selection import select_candidates
 
 
 def make_pool():
@@ -66,21 +66,15 @@ def test_favors_diversity_of_cuisines():
     assert all_distinct == trials
 
 
-def test_high_vote_beats_zero_vote_within_cuisine():
-    """Within the Italian cuisine, the popular option should be chosen far more
-    often than the offered-but-zero-vote option across many trials."""
-    popular = 0
-    meh = 0
-    trials = 2000
-    for seed in range(trials):
-        rng = random.Random(seed)
-        picks = select_candidates(make_pool(), n=5, rng=rng)
-        names = {r.name for r in picks}
-        if "Popular Italian" in names:
-            popular += 1
-        if "Meh Italian" in names:
-            meh += 1
-    assert popular > meh, f"popular={popular} meh={meh}"
+def test_vote_history_has_no_effect():
+    pool = make_pool()
+    for seed in range(100):
+        before = [r.name for r in select_candidates(pool, n=5, rng=random.Random(seed))]
+        for i, restaurant in enumerate(pool):
+            restaurant.total_votes = i * 100000
+            restaurant.times_selected = 1000 - i
+        after = [r.name for r in select_candidates(pool, n=5, rng=random.Random(seed))]
+        assert before == after
 
 
 def test_never_offered_are_explored():
@@ -96,14 +90,6 @@ def test_never_offered_are_explored():
             new_seen += 1
     # They belong to unique cuisines, so they should appear very frequently.
     assert new_seen > trials * 0.5, f"new_seen={new_seen}"
-
-
-def test_optimistic_prior_beats_offered_zero_vote():
-    """A never-offered restaurant should score higher than an offered restaurant
-    that earned zero votes."""
-    never = Restaurant(name="never", cuisine="x", times_selected=0, total_votes=0)
-    offered_zero = Restaurant(name="zero", cuisine="x", times_selected=10, total_votes=0)
-    assert score_restaurant(never) > score_restaurant(offered_zero)
 
 
 def test_deterministic_with_same_seed():
@@ -146,3 +132,18 @@ def test_mixed_case_cuisine_treated_as_one_bucket():
         cuisines = {r.cuisine.strip().casefold() for r in picks}
         assert cuisines == {"japanese", "thai"}, f"seed={seed} picks={[r.name for r in picks]}"
         assert any(r.name == "Solo Thai" for r in picks)
+
+
+def test_explicit_inclusions_leave_other_cuisines_for_fill():
+    pool = [Restaurant(name="Another sushi", cuisine="Japanese"),
+            Restaurant(name="Pizza", cuisine="Italian"), Restaurant(name="Curry", cuisine="Indian")]
+    for seed in range(30):
+        picks = select_candidates(pool, n=2, rng=random.Random(seed), selected_cuisines=(" JAPANESE ",))
+        assert {r.cuisine for r in picks} == {"Italian", "Indian"}
+
+
+def test_cuisine_sampling_is_not_biased_by_bucket_size():
+    pool = [Restaurant(name=f"Pizza {i}", cuisine="Italian") for i in range(100)]
+    pool.append(Restaurant(name="Sushi", cuisine="Japanese"))
+    sushi = sum(select_candidates(pool, n=1, rng=random.Random(seed))[0].name == "Sushi" for seed in range(1000))
+    assert 400 < sushi < 600

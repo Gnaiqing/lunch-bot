@@ -17,11 +17,12 @@ step). **The bot never creates or places the order.** It talks to Slack over
 **Socket Mode** (no public URL or open port needed) and runs as a single
 long-lived process on the lab compute cluster via **SkyPilot**.
 
-The **production** channel is **#dl-time-series-tabular** (`C03J1AVLGFM`, the
-default). **#thoughts-on-lunch** (`C0C4DT9J75Z`) is the **test** channel — set
-`SLACK_CHANNEL_ID` to it while testing. Every day/time and the channel are
-configurable, so other reading groups can run their own instance (see
-[§11](#11-reusing-for-another-reading-group)).
+Invite the bot to any channels that need it. Manual commands always use the
+current channel, with independent polls and votes. No channel allowlist is needed.
+For optional automatic jobs, set `scheduled_channel_ids` in YAML or
+`SCHEDULED_CHANNEL_IDS=C_ONE,C_TWO`; all targets use the configured schedule.
+The restaurant candidate list is shared; members can add restaurants and manage
+polls, while shared-list edits and removals require a configured manager.
 
 ## 2. Prerequisites
 
@@ -35,8 +36,8 @@ configurable, so other reading groups can run their own instance (see
 ## 3. Slack credentials (Socket Mode)
 
 Lunch Bot uses Socket Mode, so you need two Slack secrets
-(`SLACK_APP_TOKEN`, `SLACK_BOT_TOKEN`) plus the target channel id
-(`SLACK_CHANNEL_ID`). `SLACK_SIGNING_SECRET` is **optional** — it's only used by
+(`SLACK_APP_TOKEN`, `SLACK_BOT_TOKEN`). Channel IDs are optional and used only
+for automatic scheduling. `SLACK_SIGNING_SECRET` is **optional** — it's only used by
 an HTTP request receiver, which Socket Mode does not run, so you can skip it.
 
 1. Go to <https://api.slack.com/apps> → **Create New App** → **From scratch**.
@@ -59,11 +60,11 @@ an HTTP request receiver, which Socket Mode does not run, so you can skip it.
 7. *(Optional)* **Basic Information → Signing Secret** → copy it as
    **`SLACK_SIGNING_SECRET`**. Only needed if you later run an HTTP request
    receiver; Socket Mode does not use it, so you can skip this step.
-8. In Slack, invite the bot to the channel: `/invite @Lunch Bot`. Open the
-   channel's **About** tab and copy the **channel ID** (starts with `C…`) — set
-   this as **`SLACK_CHANNEL_ID`** (the id, not the name). Production is
-   **#dl-time-series-tabular** (`C03J1AVLGFM`, the default); use the test channel
-   **#thoughts-on-lunch** (`C0C4DT9J75Z`) while testing.
+8. In Slack, invite the bot to each desired channel: `/invite @Lunch Bot`.
+   Manual commands need no channel configuration. For optional automatic jobs,
+   copy the channel IDs from each channel's **About** tab and set
+   **`SCHEDULED_CHANNEL_IDS=C_ONE,C_TWO`**. `SLACK_CHANNEL_ID` remains supported
+   as the legacy single scheduling target.
 
 ## 4. Google Places key → `GOOGLE_MAPS_API_KEY`
 
@@ -132,7 +133,7 @@ Secrets come from `.env` (or the shell). Non-secret knobs can live in `.env`
 | `GOOGLE_MAPS_API_KEY`  | yes     | Google API key with Places API + Geocoding API enabled. Needed for restaurant discovery. |
 | `ANTHROPIC_API_KEY`    | yes     | Anthropic API key (`sk-ant-…`). Required only when `LLM_PROVIDER=anthropic`; enables cuisine tagging + suggestion parsing. |
 | `OPENAI_API_KEY`       | yes     | OpenAI API key (`sk-…`). Required only when `LLM_PROVIDER=openai`; enables cuisine tagging + suggestion parsing. |
-| `SLACK_CHANNEL_ID`     | no      | Target channel id (`C…`), not the name. Default `C03J1AVLGFM` (#dl-time-series-tabular, production); use `C0C4DT9J75Z` (#thoughts-on-lunch) for testing. |
+| `SLACK_CHANNEL_ID`     | no      | Legacy single target for automatic scheduling only; never a restriction on manual commands. Default `C03J1AVLGFM` (#dl-time-series-tabular, production); use `C0C4DT9J75Z` (#thoughts-on-lunch) for testing. |
 | `SLACK_CHANNEL_NAME`   | no      | Human-readable channel name for display in messages (default `#dl-time-series-tabular`). |
 | `LLM_PROVIDER`         | no      | LLM provider: `anthropic` (default) or `openai`. Selects which key/model is used. |
 | `ANTHROPIC_MODEL`      | no      | Anthropic model for tagging/parsing (default `claude-haiku-4-5`). Legacy `LLM_MODEL` still honored. |
@@ -143,7 +144,8 @@ Secrets come from `.env` (or the shell). Non-secret knobs can live in `.env`
 | `SEARCH_RADIUS_M`      | no      | Nearby-search radius in metres (default `5000`). |
 | `POLL_SIZE`            | no      | Restaurants offered per poll; keep 4–6 (default `5`). |
 | `MAX_PRICE_LEVEL`      | no      | Coarse budget ceiling, Google price_level 0–4 (default `2`). |
-| `EXPLORATION_C`        | no      | UCB exploration weight for selection (default `1.0`). |
+| `SCHEDULED_CHANNEL_IDS` | no | Comma-separated automatic job targets; falls back to `SLACK_CHANNEL_ID` when empty. |
+| `EXPLORATION_C`        | no      | Legacy compatibility setting; ignored by random sampling. |
 | `DB_PATH`              | no      | SQLite database file path (default `lunch_bot.db`). |
 | `RESTAURANTS_CSV`      | no      | Candidate source for the seed script (default `data/restaurants_seed.csv`). |
 | `TIMEZONE`             | no      | Scheduler timezone (default `America/Toronto`). |
@@ -238,7 +240,7 @@ sky down lunch-bot     # tear down
 ## 10. Weekly flow
 
 The timed steps below run only when `scheduler_enabled` is true. It defaults to
-false, in which case a manager must explicitly create/close polls and send the
+false, in which case members explicitly create/close polls and send the
 order reminder. All days/times are configurable via `schedule` (see §6) and
 local to `timezone`.
 
@@ -255,7 +257,7 @@ local to `timezone`.
 - Poll results show each choice's share of all selections and mention the Slack
   users who selected it. Restaurant names link to their stored Google Maps URL.
 - **Poll close + announce — Wed 10:00 (when enabled)** — the bot closes the poll, tallies and
-  records the votes (updating preference memory), and announces the winner. It
+  records the votes for historical reporting, and announces the winner. It
   prompts the **organizer** to create and post the Uber Eats **group-order** link
   (a suggested search is included to save a lookup).
 - **Order reminder — Thu 10:00 (when enabled)** — the bot pings the group to place their orders

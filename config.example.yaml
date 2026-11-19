@@ -2,14 +2,14 @@
 # Copy to `config.yaml` (gitignored) and adjust. Environment variables override
 # any value set here. Secrets (tokens, API keys) belong in `.env`, NOT here.
 
-# Slack channel id (not name). Default below is the PRODUCTION channel
-# #dl-time-series-tabular (C03J1AVLGFM).
-# For TESTING, set this to the test channel #thoughts-on-lunch (C0C4DT9J75Z).
+# Optional targets for AUTOMATIC jobs. These are not a channel allowlist:
+# manual commands always operate in the channel where they are sent.
+# When empty, automatic jobs fall back to the legacy slack_channel_id below.
+scheduled_channel_ids: []  # e.g. ["C_ONE", "C_TWO"]
 slack_channel_id: "C03J1AVLGFM"
-# Human-readable channel name, shown in some messages (display only).
-slack_channel_name: "#dl-time-series-tabular"
-# Slack member IDs allowed to remove current-poll choices or candidate-list
-# restaurants. Everyone can add; only these managers can remove.
+slack_channel_name: "#dl-time-series-tabular"  # legacy display setting
+# Only shared restaurant-list editing/removal requires these managers.
+# Everyone can add candidates and create/change/close/cancel polls.
 manager_user_ids: ["U0AA0UMN333"]
 
 # Disabled by default: polls and reminders are triggered with explicit Slack
@@ -35,8 +35,7 @@ max_poll_options: 10
 # ~$30/person budget. Restaurants with an unknown price_level are kept.
 max_price_level: 2
 
-# UCB-style exploration weight for the selection algorithm. Higher => explore
-# rarely/never-offered restaurants more aggressively.
+# Legacy setting accepted for compatibility; no effect on uniform sampling.
 exploration_c: 1.0
 
 # SQLite database file path (gitignored).

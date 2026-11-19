@@ -18,10 +18,11 @@ Socket Mode, and provide the tokens via environment variables.
 from __future__ import annotations
 
 import json
+import logging
 import random
 import re
 import uuid
-from datetime import datetime
+from dataclasses import replace
 
 from . import db, polls
 from .commands import (
@@ -241,7 +242,6 @@ def build_app(config: Config, conn, llm=None):
             matches,
             n=1,
             rng=random.Random(),
-            exploration_c=config.exploration_c,
         )[0]
         return selected, []
 
@@ -340,8 +340,8 @@ def build_app(config: Config, conn, llm=None):
             )
         return "\n".join(lines)
 
-    def current_poll_text() -> str:
-        poll = db.get_open_poll(conn, config.slack_channel_id)
+    def current_poll_text(channel: str) -> str:
+        poll = db.get_open_poll(conn, channel)
         if poll is None:
             return "There is no open lunch poll right now."
         option_ids = db.get_poll_option_ids(conn, poll["id"])
@@ -354,7 +354,7 @@ def build_app(config: Config, conn, llm=None):
                 lines.append(f"• {restaurant.name} — {count} vote{'s' if count != 1 else ''}")
         return "\n".join(lines)
 
-    def conversation_context() -> str:
+    def conversation_context(channel: str) -> str:
         restaurants = sorted(
             db.get_active_restaurants(conn), key=lambda restaurant: restaurant.name.casefold()
         )
@@ -363,17 +363,18 @@ def build_app(config: Config, conn, llm=None):
             for restaurant in restaurants
         )
         return (
-            f"Configured channel: {config.slack_channel_name}.\n"
+            f"Current channel: {channel}. Poll commands apply only to this channel.\n"
             f"Automatic scheduler enabled: {config.scheduler_enabled}. "
             f"Configured schedule (used only when enabled): poll {config.schedule['poll_create'].day} "
             f"{config.schedule['poll_create'].time_str}, close "
             f"{config.schedule['poll_close'].day} {config.schedule['poll_close'].time_str}, "
             f"timezone {config.timezone}.\n"
             f"Candidate restaurants ({len(restaurants)}): {names or 'none'}.\n"
-            f"{current_poll_text()}\n"
+            f"{current_poll_text(channel)}\n"
             "The candidate list is the reusable set of all active restaurants; the current "
             "poll is only this week's subset. Everyone may add candidates or poll choices. "
-            "Only configured managers may remove either or close the current poll. Adding "
+            "Everyone may create, change, close, or cancel polls in any channel. Only "
+            "configured managers may edit or remove shared candidate restaurants. Adding "
             "to a poll also keeps the restaurant in the candidate list."
         )
 
@@ -408,16 +409,8 @@ def build_app(config: Config, conn, llm=None):
         with polls.POLL_MESSAGE_LOCK:
             added_ids = []
             rejected_ids = []
-            poll = db.get_poll(conn, poll_id)
-            excluded_ids = db.get_previous_week_winner_ids(
-                conn, config.slack_channel_id, config.timezone,
-                now=datetime.fromisoformat(poll["created_at"]) if poll else None,
-            )
             try:
                 for restaurant_id in restaurant_ids:
-                    if restaurant_id in excluded_ids:
-                        rejected_ids.append(restaurant_id)
-                        continue
                     if db.add_poll_option_if_open(
                         conn,
                         poll_id,
@@ -454,14 +447,11 @@ def build_app(config: Config, conn, llm=None):
 
         required_ids: list[int] = []
         unresolved: list[str] = []
-        cooldown_ids = db.get_previous_week_winner_ids(
-            conn, config.slack_channel_id, config.timezone
-        )
         entities = [(query, False) for query in command.queries]
         entities.extend((query, True) for query in command.cuisines)
         for query, is_cuisine in entities:
             restaurant, ambiguous = choose_from_pool(
-                query, excluding=set(required_ids) | (cooldown_ids if is_cuisine else set()),
+                query, excluding=set(required_ids),
                 cuisine=is_cuisine
             )
             if ambiguous:
@@ -471,11 +461,6 @@ def build_app(config: Config, conn, llm=None):
                 )
                 continue
             if restaurant is not None and restaurant.id is not None:
-                if restaurant.id in cooldown_ids:
-                    unresolved.append(
-                        f"'{restaurant.name}' won last week and is sitting out this week's poll."
-                    )
-                    continue
                 required_ids.append(restaurant.id)
                 continue
             if is_cuisine:
@@ -499,14 +484,14 @@ def build_app(config: Config, conn, llm=None):
         from .scheduler import create_weekly_poll
 
         poll_id = create_weekly_poll(
-            config,
+            replace(config, slack_channel_id=event["channel"]),
             conn,
             client,
             poll_size=count,
             required_restaurant_ids=required_ids,
         )
         if poll_id is None:
-            if db.get_open_poll(conn, config.slack_channel_id) is not None:
+            if db.get_open_poll(conn, event["channel"]) is not None:
                 say(
                     "There is already an open lunch poll, so I left it and its votes "
                     "unchanged. Add choices with `@lunch-bot add <restaurant or cuisine> "
@@ -519,7 +504,7 @@ def build_app(config: Config, conn, llm=None):
                 )
 
     def handle_add_to_poll(command: MentionCommand, event, say, client) -> None:
-        poll = db.get_open_poll(conn, config.slack_channel_id)
+        poll = db.get_open_poll(conn, event["channel"])
         if poll is None:
             say("There is no open poll. Create one first with `@lunch-bot create a poll with 4 choices`.")
             return
@@ -528,10 +513,6 @@ def build_app(config: Config, conn, llm=None):
             return
 
         existing_ids = set(db.get_poll_option_ids(conn, poll["id"]))
-        cooldown_ids = db.get_previous_week_winner_ids(
-            conn, config.slack_channel_id, config.timezone,
-            now=datetime.fromisoformat(poll["created_at"]),
-        )
         pending_additions: list[Restaurant] = []
         failures: list[str] = []
         entities = [(query, False) for query in command.queries]
@@ -547,18 +528,13 @@ def build_app(config: Config, conn, llm=None):
                 for restaurant in pending_additions
                 if restaurant.id is not None
             }
-            excluded_ids = existing_ids | pending_ids | cooldown_ids
+            excluded_ids = existing_ids | pending_ids
             if not is_cuisine:
                 existing_match, ambiguous = choose_from_pool(query)
                 if ambiguous:
                     failures.append(
                         f"'{query}' matches multiple restaurants: {', '.join(ambiguous)}. "
                         "Please use the full name."
-                    )
-                    continue
-                if existing_match is not None and existing_match.id in cooldown_ids:
-                    failures.append(
-                        f"'{existing_match.name}' won last week and is sitting out this week's poll."
                     )
                     continue
                 if existing_match is not None and existing_match.id in excluded_ids:
@@ -715,7 +691,7 @@ def build_app(config: Config, conn, llm=None):
             if poll is not None and poll["status"] != "open":
                 poll = None
         else:
-            poll = db.get_open_poll(conn, config.slack_channel_id)
+            poll = db.get_open_poll(conn, event["channel"])
         poll_option_ids = set(db.get_poll_option_ids(conn, poll["id"])) if poll else set()
 
         if from_pool:
@@ -843,7 +819,7 @@ def build_app(config: Config, conn, llm=None):
     ) -> None:
         from .scheduler import close_poll_and_announce
 
-        open_poll = db.get_open_poll(conn, config.slack_channel_id)
+        open_poll = db.get_open_poll(conn, event["channel"])
 
         # A combined close-and-create command is destructive. Validate everything
         # we can before closing the valid poll so a bad size or empty pool cannot
@@ -876,7 +852,10 @@ def build_app(config: Config, conn, llm=None):
         if open_poll is not None:
             try:
                 closed = close_poll_and_announce(
-                    config, conn, client, expected_poll_id=open_poll["id"]
+                    replace(config, slack_channel_id=event["channel"]),
+                    conn,
+                    client,
+                    expected_poll_id=open_poll["id"],
                 )
             except Exception as exc:  # pragma: no cover - Slack network best-effort
                 # Closing/tallying is atomic and may have succeeded before an
@@ -918,7 +897,7 @@ def build_app(config: Config, conn, llm=None):
             say("\n".join(failures) if failures else "Please use the exact restaurant name.")
             return
         source = sources[0]
-        poll = db.get_open_poll(conn, config.slack_channel_id)
+        poll = db.get_open_poll(conn, event["channel"])
         poll_option_ids = set(db.get_poll_option_ids(conn, poll["id"])) if poll else set()
         refresh_poll = source.id in poll_option_ids
 
@@ -971,9 +950,9 @@ def build_app(config: Config, conn, llm=None):
                 )
         say(message)
 
-    def handle_cancel_poll(say, client) -> None:
+    def handle_cancel_poll(channel: str, say, client) -> None:
         with polls.POLL_MESSAGE_LOCK:
-            poll = db.get_open_poll(conn, config.slack_channel_id)
+            poll = db.get_open_poll(conn, channel)
             if poll is None:
                 say("There is no open poll to cancel.")
                 return
@@ -1027,10 +1006,26 @@ def build_app(config: Config, conn, llm=None):
             return
         if llm is not None:
             try:
-                command = llm.route_message(text, conversation_context())
-            except Exception:  # pragma: no cover - provider/network best-effort
+                command = llm.route_message(text, conversation_context(event["channel"]))
+            except Exception as exc:  # provider/network best-effort
+                logging.getLogger(__name__).warning(
+                    "Language routing failed (provider=%s, error=%s, status=%s)",
+                    config.llm_provider, type(exc).__name__, getattr(exc, "status_code", None),
+                )
                 fallback = parse_mention_command(text)
                 if fallback.kind in MUTATING_COMMAND_KINDS or fallback.kind == "conversation":
+                    body = getattr(exc, "body", None)
+                    if (
+                        config.llm_provider == "anthropic"
+                        and isinstance(body, dict)
+                        and "credit balance is too low" in str(body).lower()
+                    ):
+                        say(
+                            "The Anthropic account has insufficient API credit, so I did not "
+                            "change anything. Please ask the bot administrator to add credit "
+                            "or configure another LLM provider, then try again."
+                        )
+                        return
                     say(
                         "I couldn't safely understand that request, so I did not change anything. "
                         "Please try again or mention me with `help`."
@@ -1049,31 +1044,10 @@ def build_app(config: Config, conn, llm=None):
                 return
 
         if command.kind in {
-            "create_poll",
-            "add_to_poll",
-            "remove_from_poll",
-            "close_poll",
-            "close_and_create_poll",
-            "cancel_poll",
-            "send_order_reminder",
-        } and event.get("channel") != config.slack_channel_id:
-            say(f"Polls can only be managed in {config.slack_channel_name}.")
-            return
-        if command.kind in {
-            "remove_from_poll",
-            "remove_from_pool",
-            "close_poll",
-            "close_and_create_poll",
-            "cancel_poll",
-            "list_inactive",
-            "restore_to_pool",
-            "rename_restaurant",
-            "change_cuisine",
-            "refresh_location",
-            "merge_restaurants",
-            "send_order_reminder",
+            "remove_from_pool", "restore_to_pool", "rename_restaurant",
+            "change_cuisine", "refresh_location", "merge_restaurants",
         } and not is_manager(event.get("user")):
-            say("Only a configured lunch-bot manager can perform this action.")
+            say("Only a configured lunch-bot manager can modify or remove shared restaurant candidates.")
             return
 
         if command.kind == "help":
@@ -1089,6 +1063,8 @@ def build_app(config: Config, conn, llm=None):
                 "• `@lunch-bot where is Miznon?`\n"
                 "New Google Maps matches require your confirmation before they are added. "
                 "Adding a restaurant to the poll also adds it to the candidate list. "
+                "Everyone can create, edit, close, or cancel polls in this channel. "
+                "Only managers can edit or remove shared restaurant candidates. "
                 "Poll votes are multi-select; click a choice again to remove your vote."
             )
             return
@@ -1108,7 +1084,7 @@ def build_app(config: Config, conn, llm=None):
             )
             return
         if command.kind == "list_poll":
-            say(current_poll_text())
+            say(current_poll_text(event["channel"]))
             return
         if command.kind == "restaurant_location":
             restaurant, ambiguous = choose_from_pool(command.queries[0])
@@ -1147,13 +1123,13 @@ def build_app(config: Config, conn, llm=None):
             handle_close_poll(command, event, say, client, create_new=True)
             return
         if command.kind == "cancel_poll":
-            handle_cancel_poll(say, client)
+            handle_cancel_poll(event["channel"], say, client)
             return
         if command.kind == "send_order_reminder":
             from .scheduler import send_order_reminder
 
             try:
-                send_order_reminder(config, conn, client)
+                send_order_reminder(replace(config, slack_channel_id=event["channel"]), conn, client)
             except Exception as exc:  # pragma: no cover - Slack network best-effort
                 say(f"I couldn't send the order reminder: {exc}")
                 return
@@ -1179,7 +1155,7 @@ def build_app(config: Config, conn, llm=None):
                 )
                 return
             try:
-                answer = llm.answer_question(text, conversation_context())
+                answer = llm.answer_question(text, conversation_context(event["channel"]))
             except Exception:  # pragma: no cover - provider best-effort
                 answer = ""
             say(
@@ -1248,8 +1224,13 @@ def build_app(config: Config, conn, llm=None):
         ack()
         token = body.get("actions", [{}])[0].get("value", "")
         user_id = body.get("user", {}).get("id")
-        if not is_manager(user_id):
-            action_error(client, body, "Only a configured manager can confirm this action.")
+        pending = db.get_pending_manager_action(conn, token)
+        if pending and json.loads(pending["payload"]).get("from_pool") and not is_manager(user_id):
+            action_error(client, body, "Only a configured manager can remove shared candidates.")
+            return
+        channel, _ = action_message_location(body)
+        if pending and pending["slack_channel"] != channel:
+            action_error(client, body, "Confirm this action in its original channel.")
             return
         pending = db.claim_pending_manager_action(conn, token, user_id)
         if pending is None:
@@ -1341,6 +1322,13 @@ def build_app(config: Config, conn, llm=None):
         if pending["slack_user_id"] != user_id:
             action_error(client, body, "Only the person who requested this restaurant can confirm it.")
             return
+        channel, _ = action_message_location(body)
+        if channel != pending["slack_channel"]:
+            action_error(client, body, "Confirm this restaurant in its original channel.")
+            return
+        if pending["target"] == "refresh" and not is_manager(user_id):
+            action_error(client, body, "Only a configured manager can edit shared candidates.")
+            return
         claimed = db.claim_pending_restaurant_confirmation(conn, token, user_id)
         if claimed is None:
             action_error(client, body, "This restaurant confirmation has already been handled.")
@@ -1366,7 +1354,7 @@ def build_app(config: Config, conn, llm=None):
                 db.update_restaurant_location(conn, target.id, restaurant)
                 db.resolve_pending_restaurant_confirmation(conn, token, "confirmed")
                 message = f"Updated the stored Google Maps location for *{target.name}*."
-                poll = db.get_open_poll(conn, config.slack_channel_id)
+                poll = db.get_open_poll(conn, claimed["slack_channel"])
                 if poll and target.id in db.get_poll_option_ids(conn, poll["id"]):
                     try:
                         if not update_poll_message(poll["id"], client):
@@ -1467,6 +1455,10 @@ def build_app(config: Config, conn, llm=None):
         if pending["slack_user_id"] != user_id:
             action_error(client, body, "Only the person who requested this restaurant can cancel it.")
             return
+        channel, _ = action_message_location(body)
+        if channel != pending["slack_channel"]:
+            action_error(client, body, "Confirm this restaurant in its original channel.")
+            return
         claimed = db.claim_pending_restaurant_confirmation(conn, token, user_id)
         if claimed is None:
             action_error(client, body, "This restaurant confirmation has already been handled.")
@@ -1489,6 +1481,11 @@ def build_app(config: Config, conn, llm=None):
         action = body["actions"][0]
         user_id = body["user"]["id"]
         with polls.POLL_MESSAGE_LOCK:
+            parsed = polls.parse_vote_action_id(action["action_id"])
+            poll = db.get_poll(conn, parsed[0]) if parsed else None
+            channel, ts = action_message_location(body)
+            if poll is None or poll["slack_channel"] != channel or poll["slack_ts"] != ts:
+                return
             result = polls.handle_vote(conn, action["action_id"], user_id)
             if not result:
                 return
@@ -1512,9 +1509,6 @@ def build_app(config: Config, conn, llm=None):
                 closed=closed,
             )
 
-            container = body.get("container", {})
-            channel = body.get("channel", {}).get("id") or config.slack_channel_id
-            ts = container.get("message_ts")
             if channel and ts:
                 client.chat_update(
                     channel=channel,

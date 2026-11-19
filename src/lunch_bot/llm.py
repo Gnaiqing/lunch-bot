@@ -193,7 +193,6 @@ class AnthropicClient(LLMClient):
         resp = self._client.messages.create(
             model=self.model,
             max_tokens=max_tokens,
-            temperature=0,  # deterministic tagging/parsing
             system=system,
             messages=[{"role": "user", "content": user}],
         )

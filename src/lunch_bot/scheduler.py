@@ -3,7 +3,7 @@
 Three configurable bot jobs (all times local to ``config.timezone``):
 
 - **Poll create** (default Mon 10:00): build and post the poll (diverse,
-  vote-weighted candidates), opening voting.
+  randomly sampled candidates), opening voting.
 - **Poll close + announce** (default Wed 10:00): close the poll, tally + record
   votes, announce the winner, and prompt the ORGANIZER to create and post the
   Uber Eats group-order link (a suggested search is included to save a lookup).
@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import logging
 import random
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 
 from . import db, polls
@@ -48,13 +49,7 @@ def create_weekly_poll(
     """
     config.require("slack_channel_id")
 
-    excluded_ids = db.get_previous_week_winner_ids(
-        conn, config.slack_channel_id, config.timezone
-    )
-    active = [
-        restaurant for restaurant in db.get_active_restaurants(conn)
-        if restaurant.id not in excluded_ids
-    ]
+    active = db.get_active_restaurants(conn)
     if not active:
         logger.warning("No eligible restaurants in the pool; skipping poll creation.")
         return None
@@ -72,7 +67,7 @@ def create_weekly_poll(
         remaining,
         n=max(0, requested_size - len(required)),
         rng=random.Random(),
-        exploration_c=config.exploration_c,
+        selected_cuisines=tuple(restaurant.cuisine for restaurant in required),
     )
     if not candidates:
         return None
@@ -135,9 +130,8 @@ def close_poll_and_announce(
 ) -> bool:
     """Close the open poll, record votes, announce the winner, and prompt prep.
 
-    Folds the poll's votes into each restaurant's ``total_votes`` (and
-    ``times_selected``) so future selections are vote-weighted (preference
-    memory). Then posts the winner and prompts the ORGANIZER to create + post the
+    Retains aggregate vote counts for historical reporting only; candidate
+    sampling ignores them. Posts the winner and prompts the ORGANIZER to create + post the
     Uber Eats group-order link (with a suggested search to save a lookup). The
     bot never creates or places the order.
 
@@ -247,22 +241,29 @@ def build_scheduler(config: Config, conn, client, *, llm=None):
 
     scheduler = BackgroundScheduler(timezone=config.timezone)
 
-    jobs = (
-        ("poll_create", lambda: create_weekly_poll(config, conn, client)),
-        ("poll_close", lambda: close_poll_and_announce(config, conn, client)),
-        ("order_reminder", lambda: send_order_reminder(config, conn, client)),
+    channels = config.scheduled_channel_ids or (
+        (config.slack_channel_id,) if config.slack_channel_id else ()
     )
-    for job_id, func in jobs:
-        entry = config.schedule[job_id]
-        scheduler.add_job(
-            func,
-            CronTrigger(
-                day_of_week=entry.day,
-                hour=entry.hour,
-                minute=entry.minute,
-                timezone=config.timezone,
-            ),
-            id=job_id,
-            replace_existing=True,
+    if not channels:
+        raise ValueError("Automatic scheduling requires scheduled_channel_ids or slack_channel_id.")
+    for channel in dict.fromkeys(channels):
+        channel_config = replace(config, slack_channel_id=channel)
+        jobs = (
+            ("poll_create", lambda cfg=channel_config: create_weekly_poll(cfg, conn, client)),
+            ("poll_close", lambda cfg=channel_config: close_poll_and_announce(cfg, conn, client)),
+            ("order_reminder", lambda cfg=channel_config: send_order_reminder(cfg, conn, client)),
         )
+        for phase, func in jobs:
+            entry = config.schedule[phase]
+            scheduler.add_job(
+                func,
+                CronTrigger(
+                    day_of_week=entry.day,
+                    hour=entry.hour,
+                    minute=entry.minute,
+                    timezone=config.timezone,
+                ),
+                id=f"{phase}:{channel}" if len(channels) > 1 else phase,
+                replace_existing=True,
+            )
     return scheduler

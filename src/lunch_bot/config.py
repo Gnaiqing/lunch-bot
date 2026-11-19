@@ -38,11 +38,11 @@ DEFAULT_ANTHROPIC_MODEL = "claude-haiku-4-5"  # small/fast model for tagging + p
 DEFAULT_OPENAI_MODEL = "gpt-4o-mini"  # small/cheap model for tagging + parsing
 DEFAULT_RESTAURANTS_CSV = "data/restaurants_seed.csv"  # candidate source for seeding
 
-# Channels. The PRODUCTION channel is #dl-time-series-tabular; #thoughts-on-lunch
-# (C0C4DT9J75Z) is the TEST channel — set SLACK_CHANNEL_ID to it while testing.
+# Legacy single target for optional scheduling. Manual commands always use the
+# request channel; this setting never restricts where the bot can operate.
 DEFAULT_SLACK_CHANNEL_ID = "C03J1AVLGFM"  # #dl-time-series-tabular (production)
 DEFAULT_SLACK_CHANNEL_NAME = "#dl-time-series-tabular"
-# Slack members allowed to remove candidates or poll options. This project's
+# Slack members allowed to edit or remove shared candidates. This project's
 # initial manager is Naiqing; override for another workspace/group.
 DEFAULT_MANAGER_USER_IDS = ("U0AA0UMN333",)
 DEFAULT_SCHEDULER_ENABLED = False
@@ -224,6 +224,7 @@ class Config:
     slack_channel_id: Optional[str] = DEFAULT_SLACK_CHANNEL_ID
     slack_channel_name: str = DEFAULT_SLACK_CHANNEL_NAME  # human-readable, for messages
     manager_user_ids: tuple[str, ...] = DEFAULT_MANAGER_USER_IDS
+    scheduled_channel_ids: tuple[str, ...] = ()  # automatic jobs only; never an allowlist
     scheduler_enabled: bool = DEFAULT_SCHEDULER_ENABLED
     office_address: str = DEFAULT_OFFICE_ADDRESS
     office_lat: float = DEFAULT_OFFICE_LAT
@@ -348,6 +349,9 @@ def load_config(
         manager_user_ids=_as_string_tuple(
             pick("SLACK_MANAGER_USER_IDS", "manager_user_ids", DEFAULT_MANAGER_USER_IDS),
             DEFAULT_MANAGER_USER_IDS,
+        ),
+        scheduled_channel_ids=_as_string_tuple(
+            pick("SCHEDULED_CHANNEL_IDS", "scheduled_channel_ids", ())
         ),
         scheduler_enabled=_as_bool(
             pick("SCHEDULER_ENABLED", "scheduler_enabled", DEFAULT_SCHEDULER_ENABLED),

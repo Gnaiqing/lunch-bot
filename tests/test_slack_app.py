@@ -780,7 +780,7 @@ def test_ambiguous_restaurant_name_requests_full_name(monkeypatch, tmp_path):
     assert "matches multiple restaurants" in replies[0]
 
 
-def test_non_manager_cannot_remove_poll_choice(monkeypatch, tmp_path):
+def test_non_manager_can_remove_poll_choice(monkeypatch, tmp_path):
     monkeypatch.setattr("slack_bolt.App", _FakeBoltApp)
     config = load_config(
         env={
@@ -809,9 +809,10 @@ def test_non_manager_cannot_remove_poll_choice(monkeypatch, tmp_path):
         client=client,
     )
 
-    assert db.get_poll_option_ids(conn, poll_id) == [miznon_id]
-    assert client.updates == []
-    assert "Only a configured lunch-bot manager" in replies[0]
+    assert db.get_poll_option_ids(conn, poll_id) == []
+    assert len(client.updates) == 1
+    assert db.get_restaurant(conn, miznon_id).active
+    assert "Removed" in replies[0]
 
 
 def test_manager_removes_poll_choice_but_keeps_candidate(monkeypatch, tmp_path):
@@ -1123,7 +1124,7 @@ def test_bare_yes_never_replays_or_infers_a_mutation(monkeypatch, tmp_path):
     assert "repeat the complete action" in replies[0]
 
 
-def test_non_manager_cannot_close_poll(monkeypatch, tmp_path):
+def test_non_manager_can_close_poll(monkeypatch, tmp_path):
     monkeypatch.setattr("slack_bolt.App", _FakeBoltApp)
     config = load_config(
         env={
@@ -1152,10 +1153,10 @@ def test_non_manager_cannot_close_poll(monkeypatch, tmp_path):
         client=client,
     )
 
-    assert db.get_poll(conn, poll_id)["status"] == "open"
-    assert client.posts == []
-    assert client.updates == []
-    assert "Only a configured lunch-bot manager" in replies[0]
+    assert db.get_poll(conn, poll_id)["status"] == "closed"
+    assert len(client.posts) == 1
+    assert len(client.updates) == 1
+    assert "Closed the current poll" in replies[0]
 
 
 def test_manager_closes_poll_disables_voting_and_announces_winner(monkeypatch, tmp_path):
@@ -1729,7 +1730,7 @@ def test_manager_refreshes_location_after_google_confirmation(monkeypatch, tmp_p
     assert client.updates[0]["ts"] == "1700000000.000601"
 
 
-def test_only_manager_can_send_manual_order_reminder(monkeypatch, tmp_path):
+def test_any_member_can_send_manual_order_reminder(monkeypatch, tmp_path):
     monkeypatch.setattr("slack_bolt.App", _FakeBoltApp)
     config = load_config(
         env={
@@ -1751,15 +1752,15 @@ def test_only_manager_can_send_manual_order_reminder(monkeypatch, tmp_path):
         say=replies.append,
         client=client,
     )
-    assert client.posts == []
-    assert "Only a configured lunch-bot manager" in replies[-1]
+    assert len(client.posts) == 1
+    assert replies[-1] == "Sent the order reminder."
 
     app.events["app_mention"](
         event={"channel": "C_TEST", "user": "U_MANAGER", "text": "send reminder"},
         say=replies.append,
         client=client,
     )
-    assert len(client.posts) == 1
+    assert len(client.posts) == 2
     assert client.posts[0]["text"].startswith("Reminder: place your lunch orders")
     assert replies[-1] == "Sent the order reminder."
 
@@ -1966,7 +1967,7 @@ def test_add_confirmation_notification_failure_keeps_committed_state(
 
 
 @pytest.mark.parametrize('kind', ['create_poll', 'add_to_poll'])
-def test_mentions_reject_last_week_winner(monkeypatch, tmp_path, kind):
+def test_mentions_allow_last_week_winner(monkeypatch, tmp_path, kind):
     from datetime import datetime, timedelta, timezone
 
     monkeypatch.setattr('slack_bolt.App', _FakeBoltApp)
@@ -1994,10 +1995,177 @@ def test_mentions_reject_last_week_winner(monkeypatch, tmp_path, kind):
         event={'channel': 'C_TEST', 'text': '<@U_BOT> include Last Winner'},
         say=replies.append, client=client,
     )
-    assert any('won last week' in reply for reply in replies)
-    assert not client.posts
-    assert not client.updates
+    current = db.get_open_poll(conn, 'C_TEST')
+    assert winner in db.get_poll_option_ids(conn, current['id'])
     if kind == 'add_to_poll':
-        assert db.get_poll_option_ids(conn, current) == [other]
+        assert client.updates
     else:
-        assert db.get_open_poll(conn, 'C_TEST') is None
+        assert client.posts
+
+
+def test_router_insufficient_credit_explains_blocker(monkeypatch, tmp_path):
+    monkeypatch.setattr('slack_bolt.App', _FakeBoltApp)
+    config = load_config(env={'SLACK_BOT_TOKEN': 'xoxb-test', 'SLACK_CHANNEL_ID': 'C_TEST'},
+                         load_dotenv=False, config_path='__none__.yaml')
+    conn = db.init_db(str(tmp_path / 'lunch.db'))
+
+    class CreditError(Exception):
+        status_code = 400
+        body = {'error': {'message': 'Your credit balance is too low to access the Anthropic API.'}}
+
+    class CreditRouter:
+        def route_message(self, text, context):
+            raise CreditError()
+
+    app = build_app(config, conn, llm=CreditRouter())
+    replies = []
+    app.events['app_mention'](
+        event={'channel': 'C_TEST', 'user': 'U_REQUESTER',
+               'text': '<@U_BOT> create a poll for this week'},
+        say=replies.append, client=_FakeSlackClient(),
+    )
+    assert 'insufficient API credit' in replies[0]
+    assert db.get_open_poll(conn, 'C_TEST') is None
+
+
+@pytest.mark.parametrize("operation", ["remove_from_poll", "close_poll", "cancel_poll", "close_and_create_poll"])
+def test_poll_management_is_scoped_to_request_channel(monkeypatch, tmp_path, operation):
+    monkeypatch.setattr("slack_bolt.App", _FakeBoltApp)
+    config = load_config(env={"SLACK_BOT_TOKEN": "test", "SLACK_CHANNEL_ID": "C_LEGACY"},
+                         load_dotenv=False, config_path="__none__.yaml")
+    conn = db.init_db(str(tmp_path / "multi.db"))
+    ids = [db.upsert_restaurant(conn, Restaurant(name=name, cuisine=cuisine))
+           for name, cuisine in [("Sushi", "Japanese"), ("Pizza", "Italian"), ("Curry", "Indian")]]
+    router = _FixedRouter(MentionCommand("create_poll", count=2))
+    app = build_app(config, conn, llm=router)
+    client = _FakeSlackClient()
+    replies = []
+
+    def mention(channel):
+        app.events["app_mention"](
+            event={"channel": channel, "user": "U_MEMBER", "text": "explicit poll request"},
+            say=replies.append, client=client,
+        )
+
+    for channel in ("C_A", "C_B"):
+        mention(channel)
+    a, b = (db.get_open_poll(conn, channel) for channel in ("C_A", "C_B"))
+    assert a and b and a["id"] != b["id"]
+    assert {post["channel"] for post in client.posts} == {"C_A", "C_B"}
+    assert db.get_open_poll(conn, "C_LEGACY") is None
+    b_options = db.get_poll_option_ids(conn, b["id"])
+    a_option = db.get_poll_option_ids(conn, a["id"])[0]
+    db.record_vote(conn, b["id"], b_options[0], "U_MEMBER")
+    router.command = MentionCommand(operation, queries=[db.get_restaurant(conn, a_option).name], count=2)
+    client.posts.clear()
+    client.updates.clear()
+    mention("C_A")
+    assert db.get_poll(conn, b["id"])["status"] == "open"
+    assert db.get_poll_option_ids(conn, b["id"]) == b_options
+    assert db.tally_votes(conn, b["id"]) == {b_options[0]: 1}
+    assert all(message["channel"] == "C_A" for message in client.posts + client.updates)
+    assert {r.id for r in db.get_active_restaurants(conn)} == set(ids)
+    if operation == "remove_from_poll":
+        assert a_option not in db.get_poll_option_ids(conn, a["id"])
+    elif operation == "cancel_poll":
+        assert db.get_poll(conn, a["id"])["status"] == "cancelled"
+    else:
+        assert db.get_poll(conn, a["id"])["status"] == "closed"
+    if operation == "close_and_create_poll":
+        assert db.get_open_poll(conn, "C_A")["id"] != a["id"]
+
+
+@pytest.mark.parametrize("operation", ["remove_from_pool", "rename_restaurant", "change_cuisine", "merge_restaurants"])
+def test_members_cannot_modify_shared_candidates(monkeypatch, tmp_path, operation):
+    monkeypatch.setattr("slack_bolt.App", _FakeBoltApp)
+    config = load_config(env={"SLACK_BOT_TOKEN": "test"}, load_dotenv=False, config_path="__none__.yaml")
+    conn = db.init_db(str(tmp_path / "multi.db"))
+    rid = db.upsert_restaurant(conn, Restaurant(name="Sushi", cuisine="Japanese"))
+    app = build_app(config, conn, llm=_FixedRouter(MentionCommand(operation, queries=["Sushi", "Changed"])))
+    replies = []
+    app.events["app_mention"](event={"channel": "C_ANY", "user": "U_MEMBER", "text": "edit shared list"},
+                              say=replies.append, client=_FakeSlackClient())
+    assert "Only a configured lunch-bot manager" in replies[-1]
+    restaurant = db.get_restaurant(conn, rid)
+    assert restaurant.active and restaurant.name == "Sushi" and restaurant.cuisine == "Japanese"
+
+
+def test_vote_buttons_cannot_target_another_channel_poll(monkeypatch, tmp_path):
+    monkeypatch.setattr("slack_bolt.App", _FakeBoltApp)
+    config = load_config(env={"SLACK_BOT_TOKEN": "test"}, load_dotenv=False, config_path="__none__.yaml")
+    conn = db.init_db(str(tmp_path / "multi.db"))
+    rid = db.upsert_restaurant(conn, Restaurant(name="Sushi"))
+    poll_id = db.create_poll(conn, "C_A", [rid])
+    db.set_poll_ts(conn, poll_id, "123.456")
+    app = build_app(config, conn)
+    vote = next(handler for pattern, handler in app.actions if hasattr(pattern, "match") and pattern.match("vote::1::1"))
+    client = _FakeSlackClient()
+    body = {"actions": [{"action_id": polls.vote_action_id(poll_id, rid)}], "user": {"id": "U_MEMBER"},
+            "channel": {"id": "C_B"}, "container": {"message_ts": "123.456"}}
+    vote(ack=lambda: None, body=body, client=client)
+    assert db.tally_votes(conn, poll_id) == {}
+    body["channel"]["id"] = "C_A"
+    vote(ack=lambda: None, body=body, client=client)
+    assert db.tally_votes(conn, poll_id) == {rid: 1}
+    assert client.updates[-1]["channel"] == "C_A"
+
+
+def test_member_can_confirm_bulk_poll_removal_in_original_channel(monkeypatch, tmp_path):
+    monkeypatch.setattr("slack_bolt.App", _FakeBoltApp)
+    config = load_config(env={"SLACK_BOT_TOKEN": "test"}, load_dotenv=False, config_path="__none__.yaml")
+    conn = db.init_db(str(tmp_path / "multi.db"))
+    ids = [db.upsert_restaurant(conn, Restaurant(name=name, cuisine="Japanese")) for name in ("Sushi A", "Sushi B")]
+    a = db.create_poll(conn, "C_A", ids)
+    b = db.create_poll(conn, "C_B", ids)
+    db.set_poll_ts(conn, a, "1.1")
+    db.set_poll_ts(conn, b, "2.2")
+    app = build_app(config, conn, llm=_FixedRouter(MentionCommand("remove_from_poll", cuisines=["Japanese"])))
+    client = _FakeSlackClient()
+    app.events["app_mention"](event={"channel": "C_A", "user": "U_MEMBER", "text": "remove Japanese from poll"},
+                              say=lambda _: None, client=client)
+    pending = conn.execute("SELECT * FROM pending_manager_actions").fetchone()
+    assert pending and pending["slack_channel"] == "C_A"
+    confirm = dict(app.actions)["manager_action_confirm"]
+    body = {"actions": [{"value": pending["token"]}], "user": {"id": "U_MEMBER"},
+            "channel": {"id": "C_B"}, "container": {"message_ts": "confirm.1"}}
+    confirm(ack=lambda: None, body=body, client=client)
+    assert db.get_poll_option_ids(conn, a) == ids
+    assert db.get_pending_manager_action(conn, pending["token"])["status"] == "pending"
+    body["channel"]["id"] = "C_A"
+    confirm(ack=lambda: None, body=body, client=client)
+    assert db.get_poll_option_ids(conn, a) == []
+    assert db.get_poll_option_ids(conn, b) == ids
+    assert all(db.get_restaurant(conn, rid).active for rid in ids)
+    assert db.get_pending_manager_action(conn, pending["token"])["status"] == "confirmed"
+
+
+def test_add_and_list_poll_use_current_channel_and_context(monkeypatch, tmp_path):
+    monkeypatch.setattr("slack_bolt.App", _FakeBoltApp)
+    config = load_config(env={"SLACK_BOT_TOKEN": "test"}, load_dotenv=False, config_path="__none__.yaml")
+    conn = db.init_db(str(tmp_path / "multi.db"))
+    ids = [db.upsert_restaurant(conn, Restaurant(name=name)) for name in ("Only A", "Only B", "New Choice")]
+    a = db.create_poll(conn, "C_A", [ids[0]])
+    b = db.create_poll(conn, "C_B", [ids[1]])
+    db.set_poll_ts(conn, a, "1.1")
+    db.set_poll_ts(conn, b, "2.2")
+
+    class Router(_FixedRouter):
+        def route_message(self, text, context):
+            self.context = context
+            return self.command
+
+    router = Router(MentionCommand("add_to_poll", queries=["New Choice"]))
+    app = build_app(config, conn, llm=router)
+    client = _FakeSlackClient()
+    replies = []
+    event = {"channel": "C_B", "user": "U_MEMBER", "text": "add New Choice to poll"}
+    app.events["app_mention"](event=event, say=replies.append, client=client)
+    assert db.get_poll_option_ids(conn, a) == [ids[0]]
+    assert db.get_poll_option_ids(conn, b) == [ids[1], ids[2]]
+    assert client.updates[-1]["channel"] == "C_B"
+    assert "Only B" in router.context.split("*Current lunch poll:*")[1]
+    assert "Only A" not in router.context.split("*Current lunch poll:*")[1].split("The candidate list")[0]
+    router.command = MentionCommand("list_poll")
+    app.events["app_mention"](event=event, say=replies.append, client=client)
+    assert "Only B" in replies[-1] and "New Choice" in replies[-1]
+    assert "Only A" not in replies[-1]

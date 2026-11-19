@@ -24,6 +24,7 @@ def _missing_required(env):
 
 def test_signing_secret_not_a_required_setting():
     # The signing secret is only for an HTTP receiver, never for Socket Mode.
+    assert "slack_channel_id" not in main_mod.REQUIRED_SETTINGS
     assert "slack_signing_secret" not in main_mod.REQUIRED_SETTINGS
     assert "SLACK_SIGNING_SECRET" not in main_mod.REQUIRED_SETTINGS.values()
 

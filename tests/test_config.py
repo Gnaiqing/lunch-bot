@@ -92,3 +92,12 @@ def test_require_raises_on_missing():
 def test_require_passes_when_present():
     cfg = load_config(env={"SLACK_BOT_TOKEN": "x"}, load_dotenv=False, config_path="__none__.yaml")
     cfg.require("slack_bot_token")  # should not raise
+
+
+def test_scheduled_channels_from_yaml_and_env_override(tmp_path):
+    path = tmp_path / "multi.yaml"
+    path.write_text('scheduled_channel_ids: ["C_A", "C_B", "C_A"]\n')
+    config = load_config(config_path=str(path), env={}, load_dotenv=False)
+    assert config.scheduled_channel_ids == ("C_A", "C_B")
+    config = load_config(config_path=str(path), env={"SCHEDULED_CHANNEL_IDS": "C_C C_D"}, load_dotenv=False)
+    assert config.scheduled_channel_ids == ("C_C", "C_D")
