@@ -14,6 +14,7 @@ import threading
 from typing import Optional
 
 from . import db
+from .discovery import google_maps_url
 from .models import Restaurant
 
 # action_id prefix for a vote button: "vote::<poll_id>::<restaurant_id>"
@@ -76,7 +77,11 @@ def build_poll_blocks(
     for r in restaurants:
         count = tally.get(r.id, 0)
         cuisine = f" [{r.cuisine}]" if r.cuisine else ""
-        name = f"<{r.maps_url}|{r.name}>" if r.maps_url else r.name
+        # CSV/legacy candidates may not have a saved URL. Keep every option
+        # clickable without requiring a Places API call while rendering a poll.
+        query = f"{r.name} {r.address}" if r.address else r.name
+        maps_url = r.maps_url or google_maps_url(query, r.place_id)
+        name = f"<{maps_url}|{r.name}>"
         percentage = (
             int((count / total_selections) * 100 + 0.5) if total_selections else 0
         )

@@ -39,6 +39,10 @@ Use Slack's actual bot mention rather than typing its name as plain text. The
 examples use `@lunch-bot`; select your workspace's installed bot if its display
 name differs. Commands are conversational and also accept `polly` for `poll`.
 
+Restaurant names in polls link to Google Maps. Saved Maps URLs are preferred;
+older CSV entries without a URL use a Maps search with their name, stored address,
+and Place ID when available. Rendering a poll does not require a Places API call.
+
 **Polls do not close automatically by default.** Automatic scheduling is optional
 and must be enabled by the administrator. Each channel can have one open poll at
 a time; requesting another leaves the existing poll and its votes unchanged.
