@@ -1,0 +1,15 @@
+[Unit]
+Description=Lunch bot (Slack Socket Mode)
+StartLimitIntervalSec=0
+
+[Service]
+WorkingDirectory=%h/projects/lunch-bot
+ExecStart=%h/projects/lunch-bot/.venv/bin/python -u -m lunch_bot.main
+WatchdogSec=90s
+WatchdogSignal=SIGTERM
+TimeoutAbortSec=10s
+Restart=always
+RestartSec=15s
+
+[Install]
+WantedBy=default.target

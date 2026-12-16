@@ -225,8 +225,33 @@ shares its restaurant pool and scheduling settings across its channels.
 
 ### Deployment
 
-Run the bot as a persistent process under your process manager. The repository
-also includes an optional [SkyPilot deployment spec](sky.yaml):
+On Linux, the [systemd user service](deploy/lunch-bot.service) monitors Slack
+Socket Mode. It assumes a checkout at `~/projects/lunch-bot` with a `.venv`.
+Adjust both paths if needed. Stop any manually launched copy before enabling it.
+
+```bash
+install -Dm644 deploy/lunch-bot.service ~/.config/systemd/user/lunch-bot.service
+systemctl --user daemon-reload
+systemctl --user enable --now lunch-bot.service
+journalctl --user -fu lunch-bot.service
+```
+
+The built-in Slack client handles brief disconnects. The bot signals systemd
+only when it sees successive pong replies on the same connection, even in quiet
+channels. After 90 seconds without progress, systemd terminates the bot and
+restarts it after 15 seconds. Unexpected exits also trigger a restart.
+Use `systemctl --user restart lunch-bot` after code changes or
+`systemctl --user stop lunch-bot` for an intentional stop. Check heartbeat
+progress with `systemctl --user show lunch-bot -p WatchdogTimestamp -p NRestarts`.
+The watchdog uses the built-in Slack SDK session's `last_ping_pong_time` field.
+Verify that the timestamp advances after SDK upgrades.
+
+The service starts with the user manager at login. To run between logins and
+at boot, enable user lingering with `loginctl enable-linger "$USER"`.
+Running Python directly uses Slack's normal reconnect behavior without systemd
+supervision.
+
+The repository also includes an optional [SkyPilot deployment spec](sky.yaml):
 
 ```bash
 sky launch -c lunch-bot sky.yaml

@@ -100,6 +100,7 @@ def main() -> None:
 
     from .scheduler import build_scheduler
     from .slack_app import build_app
+    from .watchdog import run_socket_mode
     from slack_bolt.adapter.socket_mode import SocketModeHandler
 
     app = build_app(config, conn, llm=llm)
@@ -128,7 +129,7 @@ def main() -> None:
 
     handler = SocketModeHandler(app, config.slack_app_token)
     logger.info("Starting Slack Socket Mode handler…")
-    handler.start()  # blocks forever
+    run_socket_mode(handler)
 
 
 if __name__ == "__main__":
